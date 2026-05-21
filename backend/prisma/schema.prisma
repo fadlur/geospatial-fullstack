@@ -1,0 +1,389 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+// Prisma TIDAK natively mendukung tipe GEOMETRY/GEOGRAPHY PostGIS.
+// Solusi: gunakan `Unsupported()` type untuk kolom spatial.
+// Query spatial (ST_DWithin, ST_Buffer, dll.) harus menggunakan raw SQL ($executeRaw/$queryRaw).
+
+// Kenapa tetap pakai Prisma meski butuh raw query untuk spatial?
+// 1. Type-safe ORM untuk 90% queries non-spatial (CRUD biasa)
+// 2. Migration management otomatis
+// 3. Prisma Client menghasilkan TypeScript types dari schema
+// 4. Prisma Studio untuk browse data
+//
+// Trade-off: Spatial operations memang harus raw SQL, tapi ini acceptable
+// karena PostGIS functions sangat spesifik dan tidak bisa di-abstraksi ORM.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// USER & AUTHENTICATION
+model User {
+  id           String    @id @default(uuid())
+  email        String    @unique
+  passwordHash String    @map("password_hash")
+  displayName  String    @map("display_name")
+  role         UserRole  @default(viewer)
+  avatarUrl    String?   @map("avatar_url")
+  preferences  Json      @default("{}")
+  lastLoginAt  DateTime? @map("last_login_at") @db.Timestamptz()
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+  deletedAt    DateTime? @map("deleted_at") @db.Timestamptz()
+
+  // Relations
+  refreshTokens          RefreshToken[]
+  apiKeys                ApiKey[]
+  mapLayers              MapLayer[]
+  datasets               Dataset[]
+  assets                 Asset[]
+  geofences              Geofence[]
+  analysisResults        AnalysisResult[]
+  auditLogs              AuditLog[]
+  geofenceAlertsResolved GeofenceAlert[]  @relation("ResolvedBy")
+
+  @@index([email])
+  @@index([role])
+  @@map("users")
+}
+
+enum UserRole {
+  admin
+  editor
+  viewer
+}
+
+// Refresh tokens untuk JWT rotation
+model RefreshToken {
+  id        String    @id @default(uuid())
+  userId    String    @map("user_id")
+  tokenHash String    @map("token_hash")
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz()
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz()
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz()
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([tokenHash])
+  @@map("refresh_tokens")
+}
+
+// API Keys untuk device/server authentication (HMAC)
+model ApiKey {
+  id         String    @id @default(uuid())
+  userId     String    @map("user_id")
+  name       String
+  keyHash    String    @map("key_hash")
+  scopes     String[]  @default([])
+  rateLimit  Int       @default(1000) @map("rate_limit")
+  lastUsedAt DateTime? @map("last_used_at") @db.Timestamptz()
+  expiresAt  DateTime? @map("expires_at") @db.Timestamptz()
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz()
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz()
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("api_keys")
+}
+
+// MAP LAYERS
+model MapLayer {
+  id          String     @id @default(uuid())
+  userId      String     @map("user_id")
+  name        String
+  description String
+  type        LayerType
+  sourceType  SourceType @map("source_type")
+  config      Json       @default("{}")
+  style       Json       @default("{}")
+  isVisible   Boolean    @default(true) @map("is_visible")
+  opacity     Float      @default(1.0)
+  zIndex      Int        @default(0) @map("z_index")
+  minZoom     Int        @default(0) @map("min_zoom")
+  maxZoom     Int        @default(0) @map("max_zoom")
+  attribution String?
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt   DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([type])
+  @@map("map_layers")
+}
+
+enum LayerType {
+  base
+  data
+  custom
+}
+
+enum SourceType {
+  vector
+  raster
+  geojson
+  wms
+  tile
+}
+
+// GEOSPATIAL DATASETS
+model Dataset {
+  id            String                                   @id @default(uuid())
+  userId        String                                   @map("user_id")
+  name          String
+  description   String?
+  fileKey       String                                   @map("file_key")
+  fileSizeBytes BigInt                                   @map("file_size_bytes")
+  fileFormat    FileFormat                               @map("file_format")
+  geometryType  String?                                  @map("geometry_type")
+  featureCount  Int                                      @default(0) @map("feature_count")
+  // bbox disimpan sebagai GEOGRAPHY(POLYGON, 4326) - pakai Unsupported()
+  bbox          Unsupported("geography(Polygon, 4326)")?
+  srid          Int                                      @default(4326)
+  schemaJson    Json                                     @default("{}") @map("schema_json")
+  status        DatasetStatus                            @default(processing)
+  errorMessage  String?                                  @map("error_message")
+  createdAt     DateTime                                 @default(now()) @map("created_at") @db.Timestamptz()
+  updateAt      DateTime                                 @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  geoFeatures GeoFeature[]
+
+  @@index([userId])
+  @@index([status])
+  @@map("dataset")
+}
+
+enum FileFormat {
+  geojson
+  shapefile
+  kml
+  gpx
+  csv
+}
+
+enum DatasetStatus {
+  uploading
+  processing
+  ready
+  error
+}
+
+// GeoFeatures - actual geospatial features
+// CATATAN: Table ini di-partition by HASH(dataset_id) via raw SQL migration
+// Prisma tidak support table partitioning natively.
+model GeoFeature {
+  id         String                                   @id @default(uuid())
+  datasetId  String                                   @map("dataset_id")
+  featureId  String?                                  @map("feature_id")
+  // geometry: GEOGRAPHY(GEOMETRY, 4326) - tipe universal untuk semua geometry
+  geometry   Unsupported("geography(Geometry, 4326)")
+  properties Json                                     @default("{}")
+  createdAt  DateTime                                 @default(now()) @map("created_at") @db.Timestamptz()
+
+  dataset Dataset @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+
+  @@index([datasetId])
+  @@map("geo_features")
+}
+
+// ASSETS (vehicle, drones, people, IoT)
+model Asset {
+  id             String                                 @id @default(uuid())
+  userId         String                                 @map("user_id")
+  name           String
+  assetType      AssetType                              @map("asset_type")
+  status         AssetStatus                            @default(offline)
+  metadata       Json                                   @default("{}")
+  // currentGeom: GEOGRAPHY(POINT, 4326)
+  currentGeom    Unsupported("geography(Point, 4326)")? @map("current_geom")
+  currentHeading Float?                                 @map("current_heading")
+  currentSpeed   Float?                                 @map("current_speed")
+  lastPositionAt DateTime?                              @map("last_position_at") @db.Timestamptz()
+  createdAt      DateTime                               @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt      DateTime                               @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  geofenceAssets GeofenceAsset[]
+  geofenceAlerts GeofenceAlert[]
+
+  @@index([userId])
+  @@index([status])
+  @@map("assets")
+}
+
+enum AssetType {
+  vehicle
+  drone
+  person
+  bicycle
+  iot
+  vessel
+}
+
+enum AssetStatus {
+  active
+  idle
+  offline
+  maintenance
+}
+
+// Asset Position - time-series data
+// CATATAN: Table ini di-partition by RANGE(recorded_at) via raw SQL migration
+model AssetPosition {
+  id         String                                @id @default(uuid())
+  assetId    String                                @map("asset_id")
+  // geom: GEOGRAPHY(POINT, 4326)
+  geom       Unsupported("geography(Point, 4326)")
+  heading    Float?
+  speed      Float?
+  altitude   Float?
+  accuracy   Float?
+  metadata   Json                                  @default("{}")
+  recordedAt DateTime                              @map("recorded_at") @db.Timestamptz()
+  createdAt  DateTime                              @default(now()) @map("created_at") @db.Timestamptz()
+
+  @@index([assetId])
+  @@index([recordedAt])
+  @@map("asset_positions")
+}
+
+// GEOFENCES
+model Geofence {
+  id            String                                   @id @default(uuid())
+  userId        String                                   @map("user_id")
+  name          String
+  description   String
+  geofenceType  GeofenceType                             @map("geofence_type")
+  // geometry: GEOGRAPHY(GEOMETRY, 4326) - Polygon, Point (circle), atau LineString (corridor)
+  geometry      Unsupported("geography(Geometry, 4326)")
+  radiusMeters  Float?                                   @map("radius_meters")
+  bufferMeters  Float?                                   @map("buffer_meters")
+  rules         Json                                     @default("{\"enter\": true, \"exit\": true, \"dwell\": false}")
+  dwellSeconds  Int?                                     @map("dwell_seconds")
+  isActive      Boolean                                  @default(true) @map("is_active")
+  alertChannels Json                                     @default("{\"websocket\":true, \"webhook\":false, \"email\":false}") @map("alert_channels")
+  webhookUrl    String?                                  @map("webhook_url")
+  color         String                                   @default("#00E5FF")
+  opacity       Float                                    @default(0.3)
+  createdAt     DateTime                                 @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt     DateTime                                 @default(now()) @updatedAt @map("updated_at") @db.Timestamptz()
+
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  geofenceAssets GeofenceAsset[]
+  geofenceAlerts GeofenceAlert[]
+
+  @@index([userId])
+  @@index([isActive])
+  @@map("geofences")
+}
+
+enum GeofenceType {
+  circle
+  polygon
+  corridor
+}
+
+// Geofence-Asset many-to-many
+model GeofenceAsset {
+  geofenceId String   @map("geofence_id")
+  assetId    String   @map("asset_id")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  geofence Geofence @relation(fields: [geofenceId], references: [id], onDelete: Cascade)
+  asset    Asset    @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@id([geofenceId, assetId])
+  @@map("geofence_assets")
+}
+
+// Geofence breach alerts
+model GeofenceAlert {
+  id         String                                @id @default(uuid())
+  geofenceId String                                @map("geofence_id")
+  assetId    String                                @map("asset_id")
+  alertType  AlertType                             @map("alert_type")
+  // assetGeom: GEOGRAPHY(POINT, 4326) - posisi asset saat alert terjadi
+  assetGeom  Unsupported("geography(Point, 4326)") @map("asset_geom")
+  isResolved Boolean                               @default(false) @map("is_resolved")
+  resolvedAt DateTime?                             @map("resolved_at") @db.Timestamptz()
+  resolvedBy String?                               @map("resolved_by")
+  metadata   Json                                  @default("{}")
+  createdAt  DateTime                              @default(now()) @map("created_at") @db.Timestamptz()
+
+  geofence Geofence @relation(fields: [geofenceId], references: [id], onDelete: Cascade)
+  asset    Asset    @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  resolver User?    @relation("ResolvedBy", fields: [resolvedBy], references: [id])
+
+  @@index([geofenceId])
+  @@index([assetId])
+  @@index([createdAt])
+  @@map("geofence_alerts")
+}
+
+enum AlertType {
+  enter
+  exit
+  dwell
+}
+
+// SPATIAL ANALYSIS RESULTS (cached)
+model AnalysisResult {
+  id           String                                    @id @default(uuid())
+  userId       String                                    @map("user_id")
+  analysisType AnalysisType                              @map("analysis_type")
+  inputParams  Json                                      @map("input_params")
+  resultGeom   Unsupported("geography(Geometry, 4326)")? @map("result_geom")
+  resultJson   Json                                      @default("{}") @map("result_json")
+  executionMs  Int?                                      @map("execution_ms")
+  isSaved      Boolean                                   @default(false) @map("is_saved")
+  name         String?
+  expiresAt    DateTime?                                 @map("expires_at") @db.Timestamptz()
+  createdAt    DateTime                                  @default(now()) @map("created_at") @db.Timestamptz()
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("analysis_results")
+}
+
+enum AnalysisType {
+  buffer
+  proximity
+  route
+  cluster
+  intersection
+  union
+}
+
+// AUDIT LOG
+model AuditLog {
+  id         String   @id @default(uuid())
+  userId     String?  @map("user_id")
+  action     String
+  resource   String
+  resourceId String?  @map("resource_id")
+  changes    Json     @default("{}")
+  ipAddress  String?  @map("ip_address")
+  userAgent  String?  @map("user_agent")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@index([resource, resourceId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}

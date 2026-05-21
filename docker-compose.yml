@@ -1,0 +1,257 @@
+# AetherMaps — Local Development Stack
+# Phase 1: Foundation (PostgreSQL + PostGIS, Redis, MinIO)
+# 
+# Kenapa Docker Compose untuk dev?
+# - Consistent environment across all dev machines (tidak ada "works on my machine")
+# - Satu command untuk start semua services: docker-compose -f docker-compose.dev.yml up -d
+# - Hot reload: backend/frontend volumes mount ke container, jadi code change langsung reflected
+# - Isolation: database, cache, storage tidak mengotori system laptop
+#
+# Kenapa PostGIS (bukan PostgreSQL biasa)?
+# - PostGIS = PostgreSQL + spatial extensions (ST_DWithin, ST_Buffer, GIST index, dll.)
+# - Semua geometry operations butuh PostGIS — tanpa ini, spatial queries tidak bisa jalan
+
+version: '3.9'
+
+services:
+  # ============================================================
+  # PostgreSQL 16 + PostGIS 3.4
+  # ============================================================
+  # PostGIS adalah ekstensi spatial untuk PostgreSQL.
+  # Container ini sudah include PostgreSQL 16 dengan PostGIS 3.4 pre-installed.
+  # Image: postgis/postgis:16-3.4 — official PostGIS project image
+  postgres:
+    image: postgis/postgis:16-3.4
+    container_name: aethermaps-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: aethermaps
+      POSTGRES_USER: dev
+      POSTGRES_PASSWORD: dev
+      # Enable PostGIS extension automatically on new databases
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+    volumes:
+      # Named volume untuk persist data — kalau container dihapus, data tetap ada
+      - pgdata:/var/lib/postgresql/data
+      # Init script untuk enable extensions dan RLS setup
+      - ./backend/prisma/init-scripts:/docker-entrypoint-initdb.d:ro
+    # Port 5432 TIDAK di-expose ke host — hanya internal Docker network.
+    # Backend connect via hostname 'postgres' di network aethermaps-network.
+    # Kalau perlu akses DB dari host (psql/pgAdmin), uncomment baris di bawah:
+    # ports:
+    #   - "5432:5432"
+    healthcheck:
+      # Check apakah PostgreSQL siap menerima connections
+      test: ["CMD-SHELL", "pg_isready -U dev -d aethermaps"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - aethermaps-network
+
+  # ============================================================
+  # Redis 7
+  # ============================================================
+  # Redis dipakai untuk 5 hal berbeda di aplikasi ini:
+  # 1. Session store (JWT refresh token lookup)
+  # 2. Rate limiting (sliding window counter per IP/API key)
+  # 3. Pub/Sub (Socket.io adapter untuk multi-instance scaling)
+  # 4. Job Queue (BullMQ menyimpan job metadata di Redis)
+  # 5. Cache (spatial tile cache, API response cache)
+  #
+  # Kenapa Redis, bukan in-memory Map/Set di Node.js?
+  # - Multi-instance scaling: 2+ server instances bisa share state via Redis
+  # - Persistence: data tidak hilang kalau server restart
+  # - Performance: Redis C-based, jauh lebih cepat dari Node.js in-memory untuk high-write
+  redis:
+    image: redis:7-alpine
+    container_name: aethermaps-redis
+    restart: unless-stopped
+    command: >
+      redis-server
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+      --appendonly yes
+    volumes:
+      - redisdata:/data
+    # Port 6379 TIDAK di-expose ke host — hanya internal Docker network.
+    # Kalau perlu akses Redis dari host, uncomment baris di bawah:
+    # ports:
+    #   - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - aethermaps-network
+
+  # ============================================================
+  # MinIO (S3-compatible object storage)
+  # ============================================================
+  # MinIO adalah self-hosted object storage yang compatible dengan AWS S3 API.
+  # Digunakan untuk menyimpan uploaded GeoJSON/Shapefile/KML files.
+  #
+  # Kenapa MinIO, bukan langsung simpan di filesystem?
+  # - Scalability: MinIO bisa scale ke cluster, filesystem tidak
+  # - S3 API compatibility: Kalau deploy ke AWS S3, code tidak perlu diubah
+  # - Metadata management: MinIO handle content-type, versioning, access control
+  # - Decoupling: storage terpisah dari application server
+  minio:
+    image: minio/minio:latest
+    container_name: aethermaps-minio
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_BROWSER: "on"
+    command: server /data --console-address ":9001"
+    volumes:
+      - miniodata:/data
+    ports:
+      # S3 API endpoint
+      - "9000:9000"
+      # Web console (browse buckets, upload/download files)
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - aethermaps-network
+
+  # ============================================================
+  # Backend (NestJS) — Development mode with hot reload
+  # ============================================================
+  # Container ini mount source code dari host, jadi perubahan langsung reflected.
+  # build: ./backend — Dockerfile harus ada di folder backend/
+  #
+  # Kenapa hot reload penting untuk dev?
+  # - Tidak perlu rebuild container setiap code change
+  # - NestJS --watch mode: restart otomatis saat .ts file berubah
+  # - Volume mount: container "lihat" file di host filesystem
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.dev
+    container_name: aethermaps-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      PORT: 3000
+      # Database URL — connect ke postgres service di Docker network
+      DATABASE_URL: postgresql://dev:dev@postgres:5432/aethermaps?schema=public
+      DATABASE_POOL_SIZE: 20
+      # Redis URL — connect ke redis service
+      REDIS_URL: redis://redis:6379
+      REDIS_DB: 0
+      # JWT secrets — development only, jangan pakai ini di production
+      JWT_SECRET: dev-jwt-secret-key-min-32-changes-for-aethermaps-2026
+      JWT_ACCESS_EXPIRY: 15m
+      JWT_REFRESH_EXPIRY: 7d
+      # MinIO config
+      STORAGE_ENDPOINT: minio
+      STORAGE_PORT: 9000
+      STORAGE_USE_SSL: false
+      STORAGE_ACCESS_KEY: minioadmin
+      STORAGE_SECRET_KEY: minioadmin
+      STORAGE_BUCKET: aethermaps-uploads
+      STORAGE_REGION: us-east-1
+      # Mapbox (opsional untuk dev)
+      MAPBOX_ACCESS_TOKEN: ${MAPBOX_ACCESS_TOKEN:-}
+      # Rate limiting
+      RATE_LIMIT_WINDOW_MS: 60000
+      RATE_LIMIT_MAX_REQUESTS: 100
+      # Logging
+      LOG_LEVEL: debug
+      LOG_FORMAT: pretty
+      # WebSocket
+      WS_CORS_ORIGIN: http://localhost:5173
+      WS_MAX_CONNECTIONS_PER_USER: 5
+      # Monitoring
+      METRICS_ENABLED: true
+      METRICS_PORT: 9090
+    volumes:
+      # Hot reload: mount source code dari host ke container
+      - ./backend/src:/app/src:ro
+      # prisma tidak pakai :ro agar Prisma CLI bisa menulis folder migrations
+      - ./backend/prisma:/app/prisma
+      # Node modules tetap di container (tidak di-mount dari host)
+      - ./backend/prisma/generated:/app/generated
+    ports:
+      - "3000:3000"
+      # Metrics endpoint (Prometheus) — uncomment kalau perlu scrape dari host
+      # - "9090:9090"
+    command: npm run start:dev
+    networks:
+      - aethermaps-network
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # ============================================================
+  # Frontend (React + Vite) — Development mode
+  # ============================================================
+  # Container ini untuk development. Production build akan di-serve oleh Nginx.
+  # Vite dev server dengan HMR (Hot Module Replacement).
+  #
+  # Kenapa Vite HMR untuk frontend dev?
+  # - HMR: module yang berubah di-reload, state yang lain tetap preserved
+  # - Jauh lebih cepat dari CRA (Create React App) webpack dev server
+  # - Native ESM: tidak perlu bundle ulang seluruh app saat development
+  # frontend:
+  #   build:
+  #     context: ./frontend
+  #     dockerfile: Dockerfile.dev
+  #   container_name: aethermaps-frontend
+  #   restart: unless-stopped
+  #   depends_on:
+  #     - backend
+  #   environment:
+  #     # Vite environment variables (prefix VITE_)
+  #     VITE_API_URL: http://localhost:3000
+  #     VITE_WS_URL: ws://localhost:3000
+  #     VITE_MAPBOX_ACCESS_TOKEN: ${MAPBOX_ACCESS_TOKEN:-}
+  #   volumes:
+  #     - ./frontend/src:/app/src:ro
+  #     - ./frontend/public:/app/public:ro
+  #     - ./frontend/index.html:/app/index.html:ro
+  #   ports:
+  #     - "5173:5173"
+  #   command: npm run dev -- --host
+  #   networks:
+  #     - aethermaps-network
+
+# ============================================================
+# Named Volumes
+# ============================================================
+# Named volumes persist data di Docker, terpisah dari container lifecycle.
+# Kalau container dihapus (docker-compose down), data di named volume tetap ada.
+# Untuk benar-benar bersihkan: docker-compose down -v
+volumes:
+  pgdata:
+    driver: local
+  redisdata:
+    driver: local
+  miniodata:
+    driver: local
+
+# ============================================================
+# Networks
+# ============================================================
+# Custom network isolasi: services hanya bisa saling komunikasi dalam network ini.
+# Backend bisa connect ke postgres:5432 (nama service = hostname di Docker network).
+# Services di network ini tidak bisa diakses dari luar kecuali yang di-expose via ports.
+networks:
+  aethermaps-network:
+    driver: bridge

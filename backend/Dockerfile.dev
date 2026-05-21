@@ -1,0 +1,41 @@
+# AetherMaps Backend — Development Dockerfile
+#
+# Kenapa Dockerfile terpisah untuk dev dan prod?
+# - Dev: butuh ts-node, hot reload, source maps, dev dependencies
+# - Prod: multi-stage build, hanya production dependencies, compiled JS saja
+#
+# Image ini menggunakan Node.js 22 (LTS) — sama dengan runtime requirement.
+# Alpine variant lebih kecil (~40MB vs ~200MB debian), tapi musl libc bisa
+# bermasalah dengan native dependencies (bcrypt, Prisma binaries).
+# Kita pakai alpine dengan `libc6-compat` untuk compatibility.
+
+FROM node:22-alpine
+
+# Install libc6-compat untuk native binaries compatibility
+RUN apk add --no-cache libc6-compat
+
+# Set working directory
+WORKDIR /app
+
+# Copy package files dulu (untuk Docker layer caching)
+COPY package*.json ./
+COPY prisma ./prisma/
+
+# Install dependencies (include devDependencies untuk hot reload)
+RUN npm ci
+
+# Copy source code (volumes akan override ini saat dev, tapi diperlukan untuk initial build)
+COPY . .
+
+# Generate Prisma Client SETELAH copy source — supaya binary Linux tidak ditimpa file dari host
+RUN npx prisma generate
+
+# Expose ports
+EXPOSE 3000 9090
+
+# Health check
+HEALTHCHECK --interval=15s --timeout=5s --retries=5 \
+    CMD wget --spider -q http://localhost:3000/health || exit 1
+
+# Default command: NestJS dev mode dengan watch
+CMD ["npm", "run", "start:dev"]
